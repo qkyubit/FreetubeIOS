@@ -1,0 +1,20 @@
+{
+  "name": "web",
+  "version": "1.0.0",
+  "description": "Web player bundle for the FreeTube iOS app (YouTube.js + bgutils-js + googlevideo SABR + Shaka Player)",
+  "scripts": {
+    "build": "esbuild src/main.ts --bundle --format=iife --minify --target=safari17 --loader:.css=text --legal-comments=eof --outfile=../App/Player/player.js",
+    "dev": "node dev-server.mjs"
+  },
+  "type": "commonjs",
+  "dependencies": {
+    "bgutils-js": "^4.0.3",
+    "googlevideo": "^5.0.1",
+    "shaka-player": "4.16.2",
+    "youtubei.js": "18.2.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  },
+  "private": true
+}

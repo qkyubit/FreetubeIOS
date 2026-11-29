@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<style>
+  /* touch-action: no double-tap zoom, so double taps reach Shaka's tap-to-seek. */
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; touch-action: manipulation; -webkit-user-select: none; }
+  #container { width: 100%; height: 100%; }
+  video { width: 100%; height: 100%; background: #000; }
+</style>
+</head>
+<body>
+<div id="container"><video id="video" playsinline autoplay></video></div>
+</body>
+</html>

@@ -1,0 +1,8 @@
+[Unit]
+Description=Reinstall FreeTube on the iPhone before its free-account install expires
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/Documents/Code/FreetubeIOS/Tools/refresh.py
+# The build is a background job: keep it from competing with what you are doing.
+Nice=10

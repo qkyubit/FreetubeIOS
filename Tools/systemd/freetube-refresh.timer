@@ -1,0 +1,11 @@
+[Unit]
+Description=Check hourly whether FreeTube needs reinstalling
+
+[Timer]
+# Offset from dictate-refresh.timer so the two xtool runs do not overlap.
+OnCalendar=*-*-* *:30:00
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
