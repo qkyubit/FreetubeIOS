@@ -19,6 +19,12 @@ class FtSabrStreamingAdapter extends SabrStreamingAdapter {
   private emptyCounts = new Map<string, number>();
   /** Set when the server keeps withholding media; playback then falls back to Invidious. */
   stuck = false;
+  /** Mints a fresh streaming PO token; tried once per video before giving up on YouTube. */
+  remint?: () => Promise<void>;
+  private reminting?: Promise<void>; // shared by the audio and video streams
+  private remintedKeys = new Set<string>();
+  private remintWorked = false;
+  private lastStatus?: number;
 
   async handleResponse(response: any): Promise<any> {
     const self = this as any;
@@ -26,11 +32,27 @@ class FtSabrStreamingAdapter extends SabrStreamingAdapter {
     const out = await super.handleResponse(response);
     const si = meta?.streamInfo;
     const key = meta?.format ? createFormatKey(meta.format) || '' : '';
+    const status = si?.streamProtectionStatus?.status;
+    if (status && status !== this.lastStatus) {
+      this.lastStatus = status;
+      console.info(`[ft] SABR stream protection status ${status} (${({ 1: 'token accepted', 2: 'attestation pending', 3: 'rejected' } as any)[status] ?? '?'})`);
+    }
     if ((window as any).ftDebug && !response.data?.byteLength) console.info('[sabr] empty', meta ? JSON.stringify({ itag: meta.format?.itag, init: meta.isInit, si: meta.streamInfo, err: meta.error }).slice(0, 700) : 'no metadata for ' + String(response.url).slice(0, 80));
-    if (response.data?.byteLength) { this.emptyCounts.delete(key); return out; }
+    if (response.data?.byteLength) {
+      this.emptyCounts.delete(key);
+      if (this.reminting && !this.remintWorked) { this.remintWorked = true; console.info('[ft] SABR media flowing again after the re-mint'); }
+      return out;
+    }
     if (!meta?.isSABR || !si?.nextRequestPolicy || si.redirect || si.reloadPlaybackContext || si.sabrContextUpdate) return out;
     const n = (this.emptyCounts.get(key) ?? 0) + 1;
     this.emptyCounts.set(key, n);
+    if (n > MAX_BACKOFF_RETRIES && this.remint && !this.remintedKeys.has(key)) {
+      this.remintedKeys.add(key);
+      this.emptyCounts.delete(key);
+      if (!this.reminting) console.warn(`[ft] SABR still withholding media (protection status ${si.streamProtectionStatus?.status ?? '?'}) ; minting a fresh PO token`);
+      await (this.reminting ??= this.remint().catch((e) => console.error('[ft] PO token re-mint failed', e)));
+      return self.makeFollowupRequest(response, `sabr://${meta.format?.width ? 'video' : 'audio'}?key=${key}`, true, meta.byteRange);
+    }
     if (n > MAX_BACKOFF_RETRIES) {
       this.emptyCounts.delete(key);
       this.stuck = true;
@@ -90,7 +112,6 @@ let ready: Promise<void>;
 let segments: Segment[] = [];
 let contentBinding: string | undefined;
 let poToken: string | undefined;
-let sessionPoToken: string | undefined; // per page; the visitor data does not change
 // YouTube withholds SABR media from some IPs ("attestation pending" forever, whatever PO token is sent). Then
 // play through the Invidious instance's local=true proxy, so googlevideo never sees this device.
 let source: 'youtube' | 'invidious' = 'youtube';
@@ -125,17 +146,24 @@ async function init() {
   shaka.polyfill.installAll();
   if (!shaka.Player.isBrowserSupported()) throw new Error('Shaka Player is not supported in this web view');
 
-  innertube = await Innertube.create({ cache: new UniversalCache(false), fetch: fetchFunction, generate_session_locally: true, user_agent: navigator.userAgent });
-  // A locally generated session claims Windows/Chrome; report the browser this page really runs in instead.
+  // Session (visitor ID, client version, device fields) from YouTube itself, as its own page and the upstream
+  // example get it; cookies stay blocked, so it is new each launch. A made-up local session claimed Windows/Chrome
+  // with a months-old client version while BotGuard saw an iPhone. If YouTube cannot be reached, YouTube.js still
+  // falls back to a local session.
+  innertube = await Innertube.create({ cache: new UniversalCache(false), fetch: fetchFunction, user_agent: navigator.userAgent });
   const ua = navigator.userAgent;
   const ctx = innertube.session.context.client;
+  const localSession = ctx.osName === 'Windows';
   const safari = /Version\/([\d.]+).*Safari/.exec(ua);
-  if (safari) Object.assign(ctx, { browserName: 'Safari', browserVersion: safari[1] });
-  const mac = /Mac OS X ([\d_]+)/.exec(ua);
-  if (mac && !/iPhone|iPad/.test(ua)) Object.assign(ctx, { osName: 'Macintosh', osVersion: mac[1] });
-  console.info('[ft] client', JSON.stringify({ ua, platform: navigator.platform, osName: ctx.osName, osVersion: ctx.osVersion, browser: `${ctx.browserName} ${ctx.browserVersion}` }));
+  if (safari && (localSession || !ctx.browserName)) Object.assign(ctx, { browserName: 'Safari', browserVersion: safari[1] });
+  if (localSession) { // local fallback: report the browser this page really runs in
+    const ios = /(iPhone|iPad).*? OS ([\d_]+)/.exec(ua);
+    const mac = /Mac OS X ([\d_]+)/.exec(ua);
+    if (ios) Object.assign(ctx, { osName: ios[1], osVersion: ios[2].replace(/_/g, '.') });
+    else if (mac) Object.assign(ctx, { osName: 'Macintosh', osVersion: mac[1] });
+  }
+  console.info('[ft] client', JSON.stringify({ session: localSession ? 'local' : 'youtube', ua, platform: navigator.platform, osName: ctx.osName, osVersion: ctx.osVersion, browser: `${ctx.browserName} ${ctx.browserVersion}` }));
   console.info('[ft] Innertube ready, client', innertube.session.context.client.clientName, innertube.session.context.client.clientVersion);
-  botguardService.init(innertube).then(() => console.info('[ft] BotGuard ready')).catch((e) => console.error('[ft] BotGuard init failed', e));
 
   player = new shaka.Player();
   (window as any).ftShaka = player; // inspection from the desktop harness
@@ -293,15 +321,9 @@ async function mintContentPoToken() {
   minting = true;
   try {
     coldStartToken = botguardService.mintColdStartToken(contentBinding);
-    if (!botguardService.isInitialized()) await botguardService.reinit();
-    if (botguardService.integrityTokenBasedMinter) {
-      const minter = botguardService.integrityTokenBasedMinter;
-      poToken = await minter.mintAsWebsafeString(decodeURIComponent(contentBinding));
-      // Streaming (SABR) wants a session-bound token (visitor data), the player request a content-bound one
-      // (video ID). Sending the video-bound one to SABR gets "attestation pending" and no media.
-      sessionPoToken ??= await minter.mintAsWebsafeString(innertube.session.context.client.visitorData!);
-      console.info('[ft] PO tokens minted (player: video ID, streaming: visitor data)');
-    }
+    // One token, bound to the video ID, for the player request and SABR, as YouTube's site and Materialious do.
+    poToken = await botguardService.mint(contentBinding);
+    console.info(`[ft] PO token minted (${botguardService.lastMint})`);
   } catch (e) {
     console.error('[ft] PO token mint failed', e);
   } finally {
@@ -380,12 +402,16 @@ async function load(args: LoadArgs) {
       clientVersion: client.clientVersion,
     },
   });
+  sabr.remint = async () => {
+    poToken = undefined;
+    await mintContentPoToken();
+  };
   sabr.onMintPoToken(async () => {
     if (!poToken) {
       if (isLive) await mintContentPoToken();
       else mintContentPoToken();
     }
-    return sessionPoToken || poToken || coldStartToken || '';
+    return poToken || coldStartToken || '';
   });
   // Audio and video requests can both ask for a reload at once; share one player request.
   let reloading: Promise<void> | undefined;

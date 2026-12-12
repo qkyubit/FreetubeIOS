@@ -1,0 +1,15 @@
+[allowlist]
+description = "YouTube public client keys (FreeTube iOS port)"
+
+# By specific secret value (most precise)
+regexes = [
+    '''O43z0dpjhgX20SCx4KAo''',
+    '''AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8''',
+    '''AIzaSyDyT5W0Jh49F30Pqqtyfdf7pDLFKLJoAnw''',
+]
+
+# Or by path if you prefer
+paths = [
+    '''Web/src/BotguardService\.ts''',
+    '''App/Player/player\.js''',
+]   

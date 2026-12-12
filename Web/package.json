@@ -9,7 +9,7 @@
   "type": "commonjs",
   "dependencies": {
     "bgutils-js": "^4.0.3",
-    "googlevideo": "^5.0.1",
+    "googlevideo": "^5.1.0",
     "shaka-player": "4.16.2",
     "youtubei.js": "18.2.0"
   },

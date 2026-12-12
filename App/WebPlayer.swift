@@ -36,6 +36,10 @@ final class WebPlayer: NSObject {
         config.allowsPictureInPictureMediaPlayback = true
         config.allowsAirPlayForMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
+        // Same user agent as Mobile Safari. The web view's default lacks "Version/… Safari/…", so YouTube would see
+        // a client that matches no real browser.
+        let os = UIDevice.current.systemVersion.split(separator: ".").prefix(2).joined(separator: ".")
+        config.applicationNameForUserAgent = "Version/\(os) Mobile/15E148 Safari/604.1"
         webView = WKWebView(frame: .zero, configuration: config)
         webView.isOpaque = false
         webView.backgroundColor = .black

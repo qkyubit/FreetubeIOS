@@ -7,7 +7,7 @@ A private YouTube client for iPhone and iPad, inspired by [FreeTube](https://fre
 - **Metadata (Local API, default):** the app talks to YouTube's internal InnerTube API directly, the way FreeTube's local backend does. The `WEB` client fetches search, video details, related videos, comments, channels and playlists.
 - **Playback (web player):** videos play in a FreeTube-style web player inside a `WKWebView`. It is built from `Web/` into `App/Player/`.
   - [YouTube.js](https://github.com/LuanRT/YouTube.js) makes the `/player` request.
-  - [BgUtils](https://github.com/LuanRT/BgUtils) runs Google's BotGuard to mint PO tokens. The challenge comes from InnerTube's attestation endpoint.
+  - [BgUtils](https://github.com/LuanRT/BgUtils) runs Google's BotGuard to mint PO tokens. Each mint uses a fresh challenge from a fresh youtube.com page.
   - [googlevideo](https://github.com/LuanRT/googlevideo) streams the media over SABR, and [Shaka Player](https://github.com/shaka-project/shaka-player) plays it with its own controls.
   - The page loads with base URL `https://www.youtube.com`, so its requests are the same-origin ones YouTube's own site makes.
 - **Invidious fallback:** playback switches to your Invidious instance when YouTube refuses a video, withholds media, or the stream fails. It resumes at the same position. With `local=true` the instance proxies the video bytes, so YouTube's video servers never see your IP. Invidious can also be the preferred or fallback API for metadata, as in FreeTube.
@@ -15,12 +15,13 @@ A private YouTube client for iPhone and iPad, inspired by [FreeTube](https://fre
 
 ### PO tokens
 
-YouTube wants two differently bound PO tokens:
+YouTube wants a PO token on the `/player` request and on every SABR streaming request. The player sends one token, bound to the video ID, for both, as YouTube's site and Materialious do.
 
-- The `/player` request takes a token bound to the video ID.
-- SABR streaming takes a token bound to the session's visitor data.
+- Each video gets a fresh mint. The player fetches the youtube.com page, installs that page's `ytcfg` as `window.yt.config_`, and runs the page's BotGuard challenge in a new VM.
+- BotGuard reads `yt.config_`. Without it the token still mints and `/player` accepts it, but SABR answers "attestation pending" (status 2) and stops sending media about a minute in.
+- The playback log names the stream protection status SABR reports (1 = token accepted, 2 = pending, 3 = rejected).
 
-If you send the video-bound token to SABR, it answers "attestation pending" and sends no media. The PC and Node only ever get BotGuard's fallback token, which ignores binding, so this only shows up on the phone. Test playback changes on a device.
+The PC and Node only ever get BotGuard's fallback token, which ignores binding, so token problems only show up on the phone. Test playback changes on a device.
 
 ## Player features
 
@@ -49,7 +50,7 @@ If you send the video-bound token to SABR, it answers "attestation pending" and 
   - the API session is ephemeral;
   - the web player blocks cookies on every request;
   - the web player's data store is in-memory only, so nothing persists between launches.
-- No account and no `clickTrackingParams`. There are no playback stats or watch-time pings. The web player makes up a random visitor ID per launch; it is not linked to you.
+- No account and no `clickTrackingParams`. There are no playback stats or watch-time pings. The web player gets a fresh visitor ID from YouTube at each launch, with no cookies, so it is not linked to you. It identifies as Mobile Safari, which it is.
 - No ads: the app never shows ad and promo renderers, because the parser only accepts video, channel and playlist renderers.
 - SponsorBlock: only a 4-character SHA-256 prefix of the video ID leaves the device.
 - Optional settings: load images through Invidious, and turn off search suggestions.

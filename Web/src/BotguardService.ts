@@ -1,137 +1,67 @@
 import { fetchFunction } from './helpers.js';
-import { buildURL, GOOG_API_KEY } from 'bgutils-js/utils';
+import { buildURL, getHeaders, parseLooseJSON } from 'bgutils-js/utils';
 import { BotGuardClient } from 'bgutils-js/botguard';
 import type { WebPoSignalOutput } from 'bgutils-js/shared-types';
 import { WebPoMinter, createColdStartToken } from 'bgutils-js/webpo';
-import type { Innertube } from 'youtubei.js/web';
 
-type Challenge = { interpreterHash: string; interpreterUrl: string; program: string; globalName: string };
+const REQUEST_KEY = 'O43z0dpjhgX20SCx4KAo';
 
-export class BotguardService {
-  private readonly waaRequestKey = 'O43z0dpjhgX20SCx4KAo';
+// Every mint runs a fresh challenge from a fresh youtube.com page, with that page's ytcfg installed as
+// `window.yt.config_`, as Materialious does. BotGuard reads `yt.config_` while it runs. Without it (or with another
+// page's), the token mints without error and the player request accepts it, but SABR leaves it "attestation
+// pending" (stream protection status 2) and stops sending media about a minute in. A challenge is also meant to
+// run only once, so none is reused.
+class BotguardService {
+  /** Facts about the last mint, for the playback log. No token values. */
+  lastMint = '';
 
-  public botguardClient?: BotGuardClient;
-  public initializationPromise?: Promise<BotGuardClient | undefined> | null = null;
-  public integrityTokenBasedMinter?: WebPoMinter;
-  public bgChallenge?: Challenge;
-  private innertube?: Innertube;
-
-  async init(innertube: Innertube) {
-    this.innertube = innertube;
-    if (this.initializationPromise) {
-      return await this.initializationPromise;
-    }
-
-    return this.setup();
+  mintColdStartToken(contentBinding: string) {
+    return createColdStartToken(contentBinding);
   }
 
-  private async setup() {
-    if (this.initializationPromise)
-      return await this.initializationPromise;
+  async mint(contentBinding: string): Promise<string> {
+    const t0 = performance.now();
+    // ?app=desktop: the iPhone user agent would otherwise be redirected to m.youtube.com (another origin).
+    const page = await (await fetchFunction('https://www.youtube.com/?app=desktop')).text();
+    const ytcfg = page.match(/ytcfg\.set\(({.+?})\);/s)?.[1];
+    const atN = page.match(/window\.ytAtN\(\s*({[\s\S]*?})\s*\)/)?.[1];
+    if (!ytcfg || !atN) throw new Error(`youtube.com page without ${ytcfg ? 'ytAtN challenge' : 'ytcfg'}`);
+    const bg = parseLooseJSON(atN).R?.bgChallenge;
+    const interpreterUrl: string | undefined = bg?.interpreterUrl?.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
+    if (!bg?.program || !interpreterUrl) throw new Error('no BotGuard challenge in the youtube.com page');
+    (window as any).yt = { config_: JSON.parse(ytcfg) };
 
-    this.initializationPromise = this._initBotguard();
-
-    try {
-      this.botguardClient = await this.initializationPromise;
-      return this.botguardClient;
-    } finally {
-      this.initializationPromise = null;
-    }
-  }
-
-  private async _initBotguard() {
-    // Challenge from InnerTube's att/get, as YouTube's own page does. Tokens minted from the waa/Create challenge
-    // were accepted for the player request but SABR then withheld media ("attestation pending") or stopped
-    // after ~60 s (googlevideo issue #45).
-    const att = await this.innertube!.getAttestationChallenge('ENGAGEMENT_TYPE_UNBOUND');
-    const bg = att.bg_challenge;
-    const interpreterUrl = bg?.interpreter_url?.private_do_not_access_or_else_trusted_resource_url_wrapped_value;
-    if (!bg || !interpreterUrl) {
-      console.error('[BotguardService]', 'No BotGuard challenge in att/get response');
-      return;
-    }
-    this.bgChallenge = { interpreterHash: bg.interpreter_hash, interpreterUrl, program: bg.program, globalName: bg.global_name };
-
-    // Google's BotGuard interpreter, loaded the way youtube.com loads it.
-    if (!document.getElementById(this.bgChallenge.interpreterHash)) {
+    // Google's BotGuard interpreter, loaded the way youtube.com loads it. Its URL carries its hash, so one load
+    // serves every challenge that names it.
+    if (!document.getElementById(bg.interpreterHash)) {
       await new Promise<void>((resolve, reject) => {
         const script = document.createElement('script');
-        script.id = this.bgChallenge!.interpreterHash;
-        script.src = interpreterUrl.startsWith('//') ? `https:${interpreterUrl}` : interpreterUrl;
+        script.id = bg.interpreterHash;
+        script.src = new URL(interpreterUrl, 'https://www.youtube.com').href;
         script.onload = () => resolve();
         script.onerror = () => reject(new Error(`BotGuard interpreter failed to load: ${script.src}`));
         document.head.appendChild(script);
       });
     }
 
-    this.botguardClient = await BotGuardClient.create({
-      globalObject: globalThis,
-      globalName: this.bgChallenge.globalName,
-      program: this.bgChallenge.program
-    });
-
-    if (this.bgChallenge) {
+    const client = await BotGuardClient.create({ globalObject: globalThis, globalName: bg.globalName, program: bg.program });
+    try {
       const webPoSignalOutput: WebPoSignalOutput = [];
-      const botguardResponse = await this.botguardClient.snapshot({ webPoSignalOutput });
-
-      const integrityTokenResponse = await fetchFunction(buildURL('GenerateIT', true), {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json+protobuf',
-          'x-goog-api-key': GOOG_API_KEY,
-          'x-user-agent': 'grpc-web-javascript/0.1'
-        },
-        body: JSON.stringify([ this.waaRequestKey, botguardResponse ])
-      });
-
-      const integrityTokenResponseData = await integrityTokenResponse.json();
-      if (!Array.isArray(integrityTokenResponseData) || !integrityTokenResponseData[0])
-        console.error('[BotguardService]', 'GenerateIT', integrityTokenResponse.status, JSON.stringify(integrityTokenResponseData).slice(0, 300));
-      const [integrityToken, estimatedTtlSecs, mintRefreshThreshold, websafeFallbackToken] = integrityTokenResponseData as [string?, number?, number?, string?];
-
-      if (!integrityToken && !websafeFallbackToken) {
-        console.error('[BotguardService]', 'Could not get integrity token. Interpreter Hash:', this.bgChallenge.interpreterHash);
-        return;
+      const snapshot = await client.snapshot({ webPoSignalOutput });
+      const res = await fetchFunction(buildURL('GenerateIT', true), { method: 'POST', headers: getHeaders(), body: JSON.stringify([REQUEST_KEY, snapshot]) });
+      const [integrityToken, estimatedTtlSecs, mintRefreshThreshold, websafeFallbackToken] = await res.json() as [string?, number?, number?, string?];
+      this.lastMint = `${integrityToken ? `integrity token, TTL ${estimatedTtlSecs}s` : websafeFallbackToken ? 'fallback token only' : `GenerateIT HTTP ${res.status}, no token`}, ${Math.round(performance.now() - t0)}ms`;
+      // GenerateIT withholds the integrity token from some clients/IPs (the PC) but returns a fallback token,
+      // which YouTube accepts as the PO token itself.
+      if (!integrityToken) {
+        if (websafeFallbackToken) return websafeFallbackToken;
+        throw new Error(`GenerateIT returned no token (HTTP ${res.status})`);
       }
-      if (integrityToken) {
-        this.integrityTokenBasedMinter = await WebPoMinter.create({ integrityToken, estimatedTtlSecs, mintRefreshThreshold }, webPoSignalOutput);
-      } else {
-        // GenerateIT withholds the integrity token from some clients/IPs but still returns a websafe fallback
-        // token; YouTube accepts that directly as the PO token (verified with SABR from Node).
-        console.warn('[BotguardService]', 'No integrity token; using the websafe fallback token as PO token');
-        this.integrityTokenBasedMinter = { mintAsWebsafeString: async () => websafeFallbackToken! } as unknown as WebPoMinter;
-      }
+      const minter = await WebPoMinter.create({ integrityToken, estimatedTtlSecs, mintRefreshThreshold, websafeFallbackToken }, webPoSignalOutput);
+      return await minter.mintAsWebsafeString(contentBinding);
+    } finally {
+      client.shutdown();
     }
-
-    return this.botguardClient;
-  }
-
-  public mintColdStartToken(contentBinding: string) {
-    return createColdStartToken(contentBinding);
-  }
-
-  public isInitialized() {
-    return !!this.botguardClient && !!this.integrityTokenBasedMinter;
-  }
-
-  public dispose() {
-    if (this.botguardClient && this.bgChallenge) {
-      this.botguardClient.shutdown();
-      this.botguardClient = undefined;
-      this.integrityTokenBasedMinter = undefined;
-
-      const script = document.getElementById(this.bgChallenge.interpreterHash!);
-      if (script) {
-        script.remove();
-      }
-    }
-  }
-
-  public async reinit() {
-    if (this.initializationPromise)
-      return this.initializationPromise;
-    this.dispose();
-    return this.setup();
   }
 }
 
